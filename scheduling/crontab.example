@@ -1,0 +1,4 @@
+# 경로를 본인 것으로 바꾼 뒤:  crontab scheduling/crontab.example
+# 매일 08:00(로컬 시간) 실행. cron은 컴퓨터가 꺼져 있던 시간의 실행은 건너뜁니다.
+# macOS라면 catch-up이 되는 launchd 사용을 권장합니다.
+0 8 * * * /ABSOLUTE/PATH/TO/arxiv-cond-mat-digest/run.sh >> /ABSOLUTE/PATH/TO/arxiv-cond-mat-digest/digest.log 2>&1

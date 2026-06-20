@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd LaunchAgent.
+  1) /ABSOLUTE/PATH/TO/ 를 실제 경로로 모두 바꿉니다.
+  2) ~/Library/LaunchAgents/ 에 복사합니다.
+  3) launchctl load ~/Library/LaunchAgents/com.user.arxivdigest.plist
+  cron과 달리, 예약 시각에 Mac이 잠들어 있었으면 깨어난 뒤 한 번 따라잡아 실행합니다.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.user.arxivdigest</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/ABSOLUTE/PATH/TO/arxiv-cond-mat-digest/run.sh</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>8</integer>
+    <key>Minute</key><integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/arxiv-cond-mat-digest/digest.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/arxiv-cond-mat-digest/digest.err</string>
+</dict>
+</plist>

@@ -1,0 +1,5 @@
+feedparser>=6.0
+requests>=2.28
+beautifulsoup4>=4.12
+# 클라우드 백엔드(LLM_BACKEND=anthropic)를 쓸 때만 추가로 필요:
+anthropic>=0.40
