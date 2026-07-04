@@ -59,7 +59,7 @@ ARXIV_API_MAX_RESULTS = int(os.environ.get("DIGEST_API_MAX_RESULTS", "2000"))
 # --- LLM backend ---
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "ollama").lower()    # ollama | anthropic
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "exaone3.5:7.8b")  # bilingual EN+KO
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")  # bilingual EN+KO
 OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "180"))
 OLLAMA_TEMPERATURE = float(os.environ.get("OLLAMA_TEMPERATURE", "0.3"))
 ANTHROPIC_MODEL = os.environ.get("DIGEST_MODEL", "claude-haiku-4-5-20251001")
@@ -102,7 +102,10 @@ log = logging.getLogger("digest")
 
 def resolve_digest_date():
     if not DIGEST_DATE:
-        return datetime.now().astimezone().date()
+        # Default: UTC yesterday — the arXiv business day whose papers were
+        # announced the previous US evening (KST noon = UTC 03:00, so
+        # "yesterday UTC" is the correct submission window).
+        return (datetime.now(timezone.utc) - timedelta(days=1)).date()
     try:
         return datetime.strptime(DIGEST_DATE, "%Y-%m-%d").date()
     except ValueError:
@@ -116,9 +119,14 @@ def _local_midnight(target_date) -> datetime:
 
 
 def _date_bounds_utc(target_date) -> tuple[datetime, datetime]:
-    local_start = _local_midnight(target_date)
-    local_end = _local_midnight(target_date + timedelta(days=1)) - timedelta(minutes=1)
-    return local_start.astimezone(timezone.utc), local_end.astimezone(timezone.utc)
+    # Use target_date as the full UTC day window (00:00–23:59 UTC).
+    # resolve_digest_date() already computes the correct UTC date to query
+    # (UTC yesterday by default), so we just convert it to midnight bounds here.
+    start_utc = datetime(target_date.year, target_date.month, target_date.day,
+                         0, 0, 0, tzinfo=timezone.utc)
+    end_utc   = datetime(target_date.year, target_date.month, target_date.day,
+                         23, 59, 0, tzinfo=timezone.utc)
+    return start_utc, end_utc
 
 
 def _arxiv_date(dt: datetime) -> str:
@@ -140,14 +148,18 @@ def _api_url(category: str, start_utc: datetime, end_utc: datetime) -> str:
     return f"{ARXIV_API_BASE}?{urlencode(params)}"
 
 
-def fetch_entries(target_date) -> list[dict]:
-    """Fetch all category API queries (rate-limited) and return deduped papers."""
+def fetch_entries(target_date) -> tuple[list[dict], bool]:
+    """Fetch all category API queries (rate-limited) and return (papers, fetch_ok).
+    fetch_ok is True if at least one category returned a valid (non-bozo) feed,
+    meaning the API responded normally (even if 0 papers). False means all feeds
+    were malformed — likely rate-limited (e.g. plain-text “Rate exceeded.”)."""
     start_utc, end_utc = _date_bounds_utc(target_date)
     log.info(
-        "Target date: %s local (%s to %s GMT)",
+        "Target date: %s UTC (%s to %s GMT)",
         target_date.isoformat(), _arxiv_date(start_utc), _arxiv_date(end_utc),
     )
     papers: dict[str, dict] = {}
+    fetch_ok = False
     for i, cat in enumerate(CATEGORIES):
         if i > 0:
             time.sleep(ARXIV_REQUEST_DELAY)        # respect arXiv's 1 request / 3 s
@@ -156,6 +168,8 @@ def fetch_entries(target_date) -> list[dict]:
         feed = feedparser.parse(url)
         if feed.bozo:
             log.warning("  feed warning for %s: %s", cat, feed.bozo_exception)
+        else:
+            fetch_ok = True  # at least one valid XML response
         log.info("  %d entries", len(feed.entries))
         total = int(feed.feed.get("opensearch_totalresults", len(feed.entries)) or 0)
         if total > len(feed.entries):
@@ -164,7 +178,7 @@ def fetch_entries(target_date) -> list[dict]:
             paper = parse_entry(entry, cat)
             if paper is not None:
                 merge_paper(papers, paper)
-    return list(papers.values())
+    return list(papers.values()), fetch_ok
 
 
 def parse_entry(entry, source_category: str) -> dict | None:
@@ -621,8 +635,11 @@ def main() -> None:
     if LLM_BACKEND == "ollama":
         check_ollama()
 
-    all_papers = fetch_entries(target_date)
+    all_papers, fetch_ok = fetch_entries(target_date)
     log.info("Deduped papers across categories: %d", len(all_papers))
+    if not fetch_ok:
+        log.warning("All feeds failed (rate limited or API error) — state NOT saved to avoid data loss.")
+        return
 
     state = load_state()
     papers = select_new(all_papers, state)
