@@ -25,6 +25,7 @@ import re
 import json
 import time
 import html
+import random
 import smtplib
 import logging
 from datetime import datetime, timezone, timedelta, time as datetime_time
@@ -53,7 +54,14 @@ CATEGORIES = [
 INCLUDE_ANNOUNCE_TYPES = {"new", "cross"}          # skip "replace" / "replace-cross"
 
 ARXIV_API_BASE = "https://export.arxiv.org/api/query"
-ARXIV_REQUEST_DELAY = 3.1                          # seconds between arXiv API requests
+ARXIV_REQUEST_DELAY = float(os.environ.get("DIGEST_ARXIV_REQUEST_DELAY", "6.0"))
+ARXIV_REQUEST_JITTER = float(os.environ.get("DIGEST_ARXIV_REQUEST_JITTER", "1.5"))
+ARXIV_MAX_RETRIES = int(os.environ.get("DIGEST_ARXIV_MAX_RETRIES", "3"))
+ARXIV_TIMEOUT = int(os.environ.get("DIGEST_ARXIV_TIMEOUT", "45"))
+ARXIV_USER_AGENT = os.environ.get(
+    "DIGEST_USER_AGENT",
+    "sangjun-digest/1.0 (mailto:kic25134@gmail.com)",
+)
 ARXIV_API_MAX_RESULTS = int(os.environ.get("DIGEST_API_MAX_RESULTS", "2000"))
 
 # --- LLM backend ---
@@ -148,11 +156,55 @@ def _api_url(category: str, start_utc: datetime, end_utc: datetime) -> str:
     return f"{ARXIV_API_BASE}?{urlencode(params)}"
 
 
-def fetch_entries(target_date) -> tuple[list[dict], bool]:
-    """Fetch all category API queries (rate-limited) and return (papers, fetch_ok).
-    fetch_ok is True if at least one category returned a valid (non-bozo) feed,
-    meaning the API responded normally (even if 0 papers). False means all feeds
-    were malformed — likely rate-limited (e.g. plain-text “Rate exceeded.”)."""
+def _sleep_between_arxiv_requests() -> None:
+    delay = ARXIV_REQUEST_DELAY + random.uniform(0, ARXIV_REQUEST_JITTER)
+    log.info("Waiting %.1fs before next arXiv category request", delay)
+    time.sleep(delay)
+
+
+def _looks_like_xml(text: str, content_type: str) -> bool:
+    prefix = text.lstrip()[:64].lower()
+    return "xml" in content_type.lower() or prefix.startswith("<?xml") or prefix.startswith("<feed")
+
+
+def _fetch_feed(url: str, category: str):
+    headers = {
+        "User-Agent": ARXIV_USER_AGENT,
+        "Accept": "application/atom+xml, application/xml;q=0.9, */*;q=0.1",
+    }
+    for attempt in range(1, ARXIV_MAX_RETRIES + 1):
+        try:
+            response = requests.get(url, headers=headers, timeout=ARXIV_TIMEOUT)
+            content_type = response.headers.get("Content-Type", "")
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP {response.status_code} content-type={content_type!r}")
+            if not _looks_like_xml(response.text, content_type):
+                preview = re.sub(r"\s+", " ", response.text[:200]).strip()
+                raise RuntimeError(f"non-XML response content-type={content_type!r} body={preview!r}")
+
+            feed = feedparser.parse(response.text)
+            if feed.bozo:
+                raise RuntimeError(f"malformed feed: {feed.bozo_exception}")
+            return feed
+        except Exception as exc:
+            log.warning(
+                "  arXiv fetch failed for %s (attempt %d/%d): %s",
+                category, attempt, ARXIV_MAX_RETRIES, exc,
+            )
+            if attempt < ARXIV_MAX_RETRIES:
+                backoff = attempt * 15 + random.uniform(0, 5)
+                log.info("  retrying %s after %.1fs", category, backoff)
+                time.sleep(backoff)
+    return None
+
+
+def fetch_entries(target_date) -> tuple[list[dict], bool, list[str]]:
+    """Fetch category API queries sequentially.
+
+    Returns (papers, fetch_ok, failed_categories). A valid XML feed with zero
+    entries is success; HTTP errors, non-XML responses, and malformed XML are
+    failures and must not be mistaken for "0 papers".
+    """
     start_utc, end_utc = _date_bounds_utc(target_date)
     log.info(
         "Target date: %s UTC (%s to %s GMT)",
@@ -160,16 +212,17 @@ def fetch_entries(target_date) -> tuple[list[dict], bool]:
     )
     papers: dict[str, dict] = {}
     fetch_ok = False
+    failed_categories: list[str] = []
     for i, cat in enumerate(CATEGORIES):
         if i > 0:
-            time.sleep(ARXIV_REQUEST_DELAY)        # respect arXiv's 1 request / 3 s
+            _sleep_between_arxiv_requests()
         url = _api_url(cat, start_utc, end_utc)
         log.info("Fetching %s", url)
-        feed = feedparser.parse(url)
-        if feed.bozo:
-            log.warning("  feed warning for %s: %s", cat, feed.bozo_exception)
-        else:
-            fetch_ok = True  # at least one valid XML response
+        feed = _fetch_feed(url, cat)
+        if feed is None:
+            failed_categories.append(cat)
+            continue
+        fetch_ok = True
         log.info("  %d entries", len(feed.entries))
         total = int(feed.feed.get("opensearch_totalresults", len(feed.entries)) or 0)
         if total > len(feed.entries):
@@ -178,7 +231,7 @@ def fetch_entries(target_date) -> tuple[list[dict], bool]:
             paper = parse_entry(entry, cat)
             if paper is not None:
                 merge_paper(papers, paper)
-    return list(papers.values()), fetch_ok
+    return list(papers.values()), fetch_ok, failed_categories
 
 
 def parse_entry(entry, source_category: str) -> dict | None:
@@ -635,10 +688,16 @@ def main() -> None:
     if LLM_BACKEND == "ollama":
         check_ollama()
 
-    all_papers, fetch_ok = fetch_entries(target_date)
+    all_papers, fetch_ok, failed_categories = fetch_entries(target_date)
     log.info("Deduped papers across categories: %d", len(all_papers))
     if not fetch_ok:
         log.warning("All feeds failed (rate limited or API error) — state NOT saved to avoid data loss.")
+        return
+    if failed_categories:
+        log.warning(
+            "Some feeds failed (%s) — state NOT saved to avoid partial data loss.",
+            ", ".join(failed_categories),
+        )
         return
 
     state = load_state()
