@@ -1,6 +1,6 @@
 # arXiv Condensed Matter Daily Digest
 
-Every day, this project collects new papers from four arXiv condensed matter categories, summarizes each abstract with a **local LLM (Ollama)** in **three English and Korean lines**, attaches one representative figure plus key LaTeX equations, and sends everything as a single email. Summarization happens entirely on your own computer, with no API cost and no paper data sent to an external service when using the local backend.
+Every day, this project collects new papers from four arXiv condensed matter categories, summarizes each abstract with a **local LLM (Ollama)** in **three English and Korean lines**, attaches one representative figure plus rendered key equations, and sends everything as a single email. Summarization happens entirely on your own computer, with no API cost and no paper data sent to an external service when using the local backend.
 
 Categories: `cond-mat.mtrl-sci`, `cond-mat.mes-hall`, `cond-mat.str-el`, `cond-mat.supr-con`
 
@@ -18,7 +18,7 @@ Your computer's scheduler (cron / launchd / Task Scheduler, daily)
    |      +-- arxiv.org/html/<id> -> figures + equations
    |          (fallback to ar5iv, then omit if unavailable)
    +-- 3. Send one HTML email through Gmail SMTP:
-          inline figures via CID attachments, equations as LaTeX
+          inline figures and equation images via CID attachments
 ```
 
 Only the open arXiv version of each paper is used. Paywalled full text from journals such as Nature or PRL is never accessed.
@@ -103,6 +103,9 @@ Set these with environment variables or in `.env`.
 | `DIGEST_MAX_EQUATIONS` | `3` | Equations per paper |
 | `DIGEST_EMBED_IMAGES` | `true` | `true` embeds images inline; `false` uses remote links |
 | `DIGEST_FETCH_DELAY` | `1.0` | Delay, in seconds, between arXiv fetches |
+| `DIGEST_RENDER_EQUATIONS` | `true` | Render equations as inline PNG images when `DIGEST_EMBED_IMAGES=true` |
+| `DIGEST_EQUATION_DPI` | `180` | Resolution for rendered equation images |
+| `DIGEST_EQUATION_FONT_SIZE` | `16` | Font size for rendered equation images |
 
 **Keyword filtering:** to keep emails shorter and speed up runs, edit the `passes_filter()` hook in `arxiv_digest.py`. The commented example there shows how to keep only papers matching selected topics.
 
@@ -125,7 +128,7 @@ Because the digest can produce English/Korean summaries, Korean quality matters.
 - **arXiv new-paper announcements happen once per weekday.** Weekends and holidays usually have no new-paper email.
 - **Your computer must be on.** If a laptop is asleep, cron skips the run; launchd and Windows Task Scheduler can catch up depending on settings.
 - **Very new papers may not have arXiv HTML yet.** In that case, the email may include only the summary and omit figures or equations. This is normal, and HTML often appears within a day.
-- **Equations are shown as LaTeX source.** Email clients generally cannot run MathJax or KaTeX, but LaTeX is usually readable for physicists.
+- **Equations are rendered locally as images.** If `matplotlib` is missing or a formula uses unsupported LaTeX, the email falls back to the original LaTeX source for that equation.
 - **The "representative figure" is heuristic.** The first `<figure>` is often an overview or schematic, but it is not always the best figure.
 - **Copyright:** figures are part of the paper's copyrighted content. Personal use in your own mailbox is usually fine, but redistribution or product use should rely only on papers with suitable CC licenses, such as `dc:rights`.
 - arXiv requests are rate-limited. Aside from metadata and abstracts, the project only reads open arXiv full text and links back to the original paper.
@@ -154,7 +157,7 @@ from enrich import enrich_paper
 arxiv-cond-mat-digest/
 |-- arxiv_digest.py             # Main flow: fetch -> summarize -> figures/equations -> email
 |-- enrich.py                   # Figure/equation extraction module for arXiv HTML and ar5iv
-|-- requirements.txt            # feedparser, requests, beautifulsoup4
+|-- requirements.txt            # feedparser, requests, beautifulsoup4, matplotlib
 |-- .env.example                # Configuration template
 |-- run.sh                      # Scheduler-friendly runner
 |-- README.md

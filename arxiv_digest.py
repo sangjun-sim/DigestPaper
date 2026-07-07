@@ -25,6 +25,7 @@ import re
 import json
 import time
 import html
+import io
 import smtplib
 import logging
 from datetime import datetime, timezone, timedelta, time as datetime_time
@@ -55,6 +56,12 @@ INCLUDE_ANNOUNCE_TYPES = {"new", "cross"}          # skip "replace" / "replace-c
 ARXIV_API_BASE = "https://export.arxiv.org/api/query"
 ARXIV_REQUEST_DELAY = 3.1                          # seconds between arXiv API requests
 ARXIV_API_MAX_RESULTS = int(os.environ.get("DIGEST_API_MAX_RESULTS", "2000"))
+ARXIV_API_TIMEOUT = int(os.environ.get("DIGEST_API_TIMEOUT", "45"))
+ARXIV_API_RETRIES = int(os.environ.get("DIGEST_API_RETRIES", "3"))
+ARXIV_API_RETRY_DELAY = float(os.environ.get("DIGEST_API_RETRY_DELAY", "10.0"))
+ARXIV_API_HEADERS = {
+    "User-Agent": "arxiv-cond-mat-digest/1.0 (personal research digest; +local)",
+}
 
 # --- LLM backend ---
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "ollama").lower()    # ollama | anthropic
@@ -87,6 +94,9 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 
 SEND_WHEN_EMPTY = os.environ.get("DIGEST_SEND_WHEN_EMPTY", "false").lower() == "true"
+RENDER_EQUATIONS = os.environ.get("DIGEST_RENDER_EQUATIONS", "true").lower() == "true"
+EQUATION_DPI = int(os.environ.get("DIGEST_EQUATION_DPI", "180"))
+EQUATION_FONT_SIZE = float(os.environ.get("DIGEST_EQUATION_FONT_SIZE", "16"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -94,6 +104,12 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("digest")
+_math_renderer = None
+_math_renderer_checked = False
+
+
+class ArxivFeedError(RuntimeError):
+    """Raised when the arXiv API response cannot safely be used."""
 
 
 # --------------------------------------------------------------------------- #
@@ -140,6 +156,74 @@ def _api_url(category: str, start_utc: datetime, end_utc: datetime) -> str:
     return f"{ARXIV_API_BASE}?{urlencode(params)}"
 
 
+def _one_line(text: object, limit: int = 240) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= limit:
+        return s
+    return s[:limit].rstrip() + "..."
+
+
+def _arxiv_error_message(feed) -> str:
+    for entry in feed.entries:
+        if str(entry.get("title", "")).strip().lower() != "error":
+            continue
+        entry_id = str(entry.get("id", "")).lower()
+        authors = " ".join(a.get("name", "") for a in entry.get("authors", []))
+        if "arxiv.org/api/errors" not in entry_id and authors.lower() != "arxiv api core":
+            continue
+        message = entry.get("summary") or entry.get("description") or entry.get("id")
+        return _one_line(message)
+    return ""
+
+
+def _is_atom_feed(feed) -> bool:
+    return str(getattr(feed, "version", "")).startswith("atom")
+
+
+def _fetch_feed(url: str, category: str):
+    attempts = max(1, ARXIV_API_RETRIES)
+    last_error = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(
+                url,
+                headers=ARXIV_API_HEADERS,
+                timeout=ARXIV_API_TIMEOUT,
+            )
+            response.raise_for_status()
+        except requests.RequestException as e:
+            last_error = _one_line(e)
+        else:
+            feed = feedparser.parse(response.content)
+            if not _is_atom_feed(feed):
+                preview = _one_line(response.text)
+                last_error = "response was not an Atom feed"
+                if preview:
+                    last_error = f"{last_error}; response starts with: {preview}"
+            elif feed.bozo:
+                preview = _one_line(response.text)
+                last_error = _one_line(feed.bozo_exception)
+                if preview:
+                    last_error = f"{last_error}; response starts with: {preview}"
+            else:
+                api_error = _arxiv_error_message(feed)
+                if api_error:
+                    raise ArxivFeedError(f"arXiv API error for {category}: {api_error}")
+                return feed
+
+        if attempt < attempts:
+            delay = ARXIV_API_RETRY_DELAY * attempt
+            log.warning(
+                "  arXiv feed fetch failed for %s (attempt %d/%d): %s; retrying in %.1fs",
+                category, attempt, attempts, last_error, delay,
+            )
+            time.sleep(delay)
+
+    raise ArxivFeedError(
+        f"arXiv API feed failed for {category} after {attempts} attempts: {last_error}"
+    )
+
+
 def fetch_entries(target_date) -> list[dict]:
     """Fetch all category API queries (rate-limited) and return deduped papers."""
     start_utc, end_utc = _date_bounds_utc(target_date)
@@ -153,9 +237,7 @@ def fetch_entries(target_date) -> list[dict]:
             time.sleep(ARXIV_REQUEST_DELAY)        # respect arXiv's 1 request / 3 s
         url = _api_url(cat, start_utc, end_utc)
         log.info("Fetching %s", url)
-        feed = feedparser.parse(url)
-        if feed.bozo:
-            log.warning("  feed warning for %s: %s", cat, feed.bozo_exception)
+        feed = _fetch_feed(url, cat)
         log.info("  %d entries", len(feed.entries))
         total = int(feed.feed.get("opensearch_totalresults", len(feed.entries)) or 0)
         if total > len(feed.entries):
@@ -457,21 +539,123 @@ def _figures_html(figures: list[dict], cid_map: dict) -> str:
     return "".join(out)
 
 
-def _equations_html(equations: list[str]) -> str:
+def _get_math_renderer():
+    """Return matplotlib.pyplot if local math rendering is available."""
+    global _math_renderer, _math_renderer_checked
+    if _math_renderer_checked:
+        return _math_renderer
+    _math_renderer_checked = True
+    try:
+        os.environ.setdefault(
+            "MPLCONFIGDIR",
+            str(Path(os.environ.get("TMPDIR", "/tmp")) / "arxiv_digest_matplotlib"),
+        )
+        logging.getLogger("matplotlib").setLevel(logging.WARNING)
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        log.warning("Equation image rendering unavailable: %s. Install matplotlib.", e)
+        _math_renderer = None
+    else:
+        _math_renderer = plt
+    return _math_renderer
+
+
+def _normalize_latex_for_mathtext(latex: str) -> str:
+    """Trim arXiv/display wrappers into the subset matplotlib mathtext accepts."""
+    s = html.unescape(latex or "").strip()
+    if not s:
+        return ""
+
+    wrappers = ((r"\[", r"\]"), ("$$", "$$"), ("$", "$"))
+    for left, right in wrappers:
+        if s.startswith(left) and s.endswith(right):
+            s = s[len(left):-len(right)].strip()
+            break
+
+    for cmd in (r"\displaystyle", r"\textstyle"):
+        if s.startswith("{" + cmd):
+            s = s[len(cmd) + 1:].strip()
+            if s.endswith("}"):
+                s = s[:-1].strip()
+        elif s.startswith(cmd):
+            s = s[len(cmd):].strip()
+
+    env = r"(?:equation\*?|displaymath|math|gather\*?|align\*?|aligned|split|multline\*?)"
+    s = re.sub(rf"\\begin\{{{env}\}}", "", s)
+    s = re.sub(rf"\\end\{{{env}\}}", "", s)
+    s = re.sub(r"\\(?:label|tag|ref|eqref)\s*\{[^{}]*\}", "", s)
+    s = re.sub(r"\\(?:nonumber|notag)\b", "", s)
+    s = re.sub(r"(?<!\\)&", "", s)
+    s = re.sub(r"\\\\(?:\[[^\]]+\])?", r"\\quad ", s)
+    s = re.sub(r"\\text\s*\{([^{}]*)\}", lambda m: r"\mathrm{" + m.group(1).replace(" ", r"\ ") + "}", s)
+    s = re.sub(r"\{\\cal\s+([A-Za-z])\}", r"\\mathcal{\1}", s)
+    s = re.sub(r"(?<!\\)\$", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _render_equation_png(latex: str) -> bytes | None:
+    if not (RENDER_EQUATIONS and EMBED_IMAGES):
+        return None
+    plt = _get_math_renderer()
+    if plt is None:
+        return None
+
+    math = _normalize_latex_for_mathtext(latex)
+    if not math:
+        return None
+
+    fig = plt.figure(figsize=(0.01, 0.01), dpi=EQUATION_DPI)
+    fig.patch.set_facecolor("white")
+    try:
+        fig.text(0, 0, f"${math}$", fontsize=EQUATION_FONT_SIZE, color="#1a1a1a")
+        buf = io.BytesIO()
+        fig.savefig(
+            buf,
+            format="png",
+            dpi=EQUATION_DPI,
+            bbox_inches="tight",
+            pad_inches=0.08,
+            facecolor="white",
+            transparent=False,
+        )
+        return buf.getvalue()
+    except Exception as e:
+        log.warning("Equation image rendering failed; falling back to LaTeX: %s", e)
+        return None
+    finally:
+        plt.close(fig)
+
+
+def _equations_html(equations: list[str], equation_cids: dict, paper_key: int) -> str:
     if not equations:
         return ""
-    items = "".join(
-        '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        'font-size:12px;background:#f6f6f6;border-radius:4px;padding:6px 8px;margin:4px 0;'
-        f'overflow-x:auto;white-space:pre-wrap;">{html.escape(eq)}</div>'
-        for eq in equations
-    )
+    items = []
+    for i, eq in enumerate(equations):
+        cid = equation_cids.get((paper_key, i))
+        if cid:
+            alt = html.escape(eq[:240], quote=True)
+            items.append(
+                '<div style="background:#fff;border:1px solid #eee;border-radius:4px;'
+                'padding:6px 8px;margin:4px 0;overflow-x:auto;">'
+                f'<img src="cid:{cid}" alt="{alt}" '
+                'style="max-width:100%;height:auto;display:block;">'
+                '</div>'
+            )
+            continue
+        items.append(
+            '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+            'font-size:12px;background:#f6f6f6;border-radius:4px;padding:6px 8px;margin:4px 0;'
+            f'overflow-x:auto;white-space:pre-wrap;">{html.escape(eq)}</div>'
+        )
     return ('<div style="margin-top:8px;">'
-            '<span style="font-size:11px;color:#555;font-weight:600;">핵심 수식 (LaTeX)</span>'
-            f'{items}</div>')
+            '<span style="font-size:11px;color:#555;font-weight:600;">핵심 수식</span>'
+            f'{"".join(items)}</div>')
 
 
-def render_paper_html(p: dict, cid_map: dict) -> str:
+def render_paper_html(p: dict, figure_cids: dict, equation_cids: dict) -> str:
     s = p.get("summary", {})
     authors = html.escape(_short_authors(p["authors"]))
     cats = ", ".join(sorted(p["categories"]))
@@ -487,8 +671,8 @@ def render_paper_html(p: dict, cid_map: dict) -> str:
         summ += _lines_html(s.get("ko", []), "KO 한국어", "#1a6b3c")
 
     enr = p.get("enrichment", {})
-    figs = _figures_html(enr.get("figures", []), cid_map)
-    eqs = _equations_html(enr.get("equations", []))
+    figs = _figures_html(enr.get("figures", []), figure_cids)
+    eqs = _equations_html(enr.get("equations", []), equation_cids, id(p))
 
     return f"""\
 <div style="margin:0 0 22px 0;padding:0 0 16px 0;border-bottom:1px solid #eee;">
@@ -506,7 +690,7 @@ def render_paper_html(p: dict, cid_map: dict) -> str:
 </div>"""
 
 
-def render_html(papers: list[dict], date_str: str, cid_map: dict) -> str:
+def render_html(papers: list[dict], date_str: str, figure_cids: dict, equation_cids: dict) -> str:
     by_cat: dict[str, list] = {}
     for p in papers:
         by_cat.setdefault(sorted(p["categories"])[0], []).append(p)
@@ -525,7 +709,7 @@ def render_html(papers: list[dict], date_str: str, cid_map: dict) -> str:
             f'<h2 style="font-size:15px;color:#b31b1b;margin-top:28px;">{html.escape(cat)} '
             f'<span style="color:#999;font-weight:normal;">({len(plist)})</span></h2>'
         )
-        parts.extend(render_paper_html(p, cid_map) for p in plist)
+        parts.extend(render_paper_html(p, figure_cids, equation_cids) for p in plist)
     parts.append(FOOTER_HTML)
     parts.append("</div>")
     return "\n".join(parts)
@@ -564,18 +748,27 @@ def render_text(papers: list[dict], date_str: str) -> str:
 
 def build_message(papers: list[dict], date_str: str):
     """Build the MIME message. Returns (message, num_embedded_images)."""
-    cid_map, images = {}, []
+    figure_cids, equation_cids, images = {}, {}, []
     if EMBED_IMAGES:
-        n = 0
+        fig_n = 0
         for p in papers:
             for fig in p.get("enrichment", {}).get("figures", []):
                 if fig.get("data"):
-                    n += 1
-                    cid = f"fig{n}@digest"
-                    cid_map[id(fig)] = cid
+                    fig_n += 1
+                    cid = f"fig{fig_n}@digest"
+                    figure_cids[id(fig)] = cid
                     images.append((cid, fig["data"], fig.get("content_type", "image/png")))
+        eq_n = 0
+        for p in papers:
+            for i, eq in enumerate(p.get("enrichment", {}).get("equations", [])):
+                data = _render_equation_png(eq)
+                if data:
+                    eq_n += 1
+                    cid = f"eq{eq_n}@digest"
+                    equation_cids[(id(p), i)] = cid
+                    images.append((cid, data, "image/png"))
 
-    html_body = render_html(papers, date_str, cid_map)
+    html_body = render_html(papers, date_str, figure_cids, equation_cids)
     text_body = render_text(papers, date_str)
 
     root = MIMEMultipart("related")
@@ -621,7 +814,11 @@ def main() -> None:
     if LLM_BACKEND == "ollama":
         check_ollama()
 
-    all_papers = fetch_entries(target_date)
+    try:
+        all_papers = fetch_entries(target_date)
+    except ArxivFeedError as e:
+        log.error("%s", e)
+        sys.exit(1)
     log.info("Deduped papers across categories: %d", len(all_papers))
 
     state = load_state()
@@ -657,7 +854,7 @@ def main() -> None:
 
     msg, n_imgs = build_message(papers, date_str)
     send_message(msg)
-    log.info("Email sent (%d embedded figures).", n_imgs)
+    log.info("Email sent (%d embedded images).", n_imgs)
 
     save_state(state)
     log.info("=== Done ===")
