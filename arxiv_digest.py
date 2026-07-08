@@ -33,6 +33,7 @@ from pathlib import Path
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 
 import feedparser
@@ -54,11 +55,13 @@ CATEGORIES = [
 INCLUDE_ANNOUNCE_TYPES = {"new", "cross"}          # skip "replace" / "replace-cross"
 
 ARXIV_API_BASE = "https://export.arxiv.org/api/query"
-ARXIV_REQUEST_DELAY = 3.1                          # seconds between arXiv API requests
+ARXIV_REQUEST_DELAY = float(os.environ.get("DIGEST_API_REQUEST_DELAY", "6.0"))
 ARXIV_API_MAX_RESULTS = int(os.environ.get("DIGEST_API_MAX_RESULTS", "2000"))
 ARXIV_API_TIMEOUT = int(os.environ.get("DIGEST_API_TIMEOUT", "45"))
-ARXIV_API_RETRIES = int(os.environ.get("DIGEST_API_RETRIES", "3"))
-ARXIV_API_RETRY_DELAY = float(os.environ.get("DIGEST_API_RETRY_DELAY", "10.0"))
+ARXIV_API_RETRIES = int(os.environ.get("DIGEST_API_RETRIES", "4"))
+ARXIV_API_RETRY_DELAY = float(os.environ.get("DIGEST_API_RETRY_DELAY", "15.0"))
+ARXIV_API_429_RETRY_DELAY = float(os.environ.get("DIGEST_API_429_RETRY_DELAY", "60.0"))
+ARXIV_API_MAX_RETRY_DELAY = float(os.environ.get("DIGEST_API_MAX_RETRY_DELAY", "600.0"))
 ARXIV_API_HEADERS = {
     "User-Agent": "arxiv-cond-mat-digest/1.0 (personal research digest; +local)",
 }
@@ -75,6 +78,7 @@ SUMMARY_LANG = os.environ.get("DIGEST_LANG", "bilingual")        # en | ko | bil
 MAX_PAPERS = int(os.environ.get("DIGEST_MAX_PAPERS", "0"))       # 0 = no cap
 MAX_AUTHORS_SHOWN = 8
 DIGEST_DATE = os.environ.get("DIGEST_DATE", "").strip()          # YYYY-MM-DD, local date
+DIGEST_LOOKBACK_DAYS = max(1, int(os.environ.get("DIGEST_LOOKBACK_DAYS", "3")))
 
 # --- figure / equation extraction ---
 MAX_FIGURES = int(os.environ.get("DIGEST_MAX_FIGURES", "1"))     # figures per paper
@@ -131,10 +135,20 @@ def _local_midnight(target_date) -> datetime:
     return datetime.combine(target_date, datetime_time.min).astimezone()
 
 
-def _date_bounds_utc(target_date) -> tuple[datetime, datetime]:
-    local_start = _local_midnight(target_date)
-    local_end = _local_midnight(target_date + timedelta(days=1)) - timedelta(minutes=1)
+def _fetch_start_date(target_date):
+    return target_date - timedelta(days=DIGEST_LOOKBACK_DAYS - 1)
+
+
+def _date_range_bounds_utc(start_date, end_date) -> tuple[datetime, datetime]:
+    local_start = _local_midnight(start_date)
+    local_end = _local_midnight(end_date + timedelta(days=1)) - timedelta(minutes=1)
     return local_start.astimezone(timezone.utc), local_end.astimezone(timezone.utc)
+
+
+def _format_date_range(start_date, end_date) -> str:
+    if start_date == end_date:
+        return end_date.isoformat()
+    return f"{start_date.isoformat()}..{end_date.isoformat()}"
 
 
 def _arxiv_date(dt: datetime) -> str:
@@ -180,10 +194,39 @@ def _is_atom_feed(feed) -> bool:
     return str(getattr(feed, "version", "")).startswith("atom")
 
 
+def _retry_after_seconds(response) -> float | None:
+    if response is None:
+        return None
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def _retry_delay_seconds(attempt: int, status_code: int | None, retry_after: float | None) -> float:
+    base = ARXIV_API_429_RETRY_DELAY if status_code == 429 else ARXIV_API_RETRY_DELAY
+    delay = min(base * (2 ** (attempt - 1)), ARXIV_API_MAX_RETRY_DELAY)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+    return delay
+
+
 def _fetch_feed(url: str, category: str):
     attempts = max(1, ARXIV_API_RETRIES)
     last_error = ""
     for attempt in range(1, attempts + 1):
+        status_code = None
+        retry_after = None
         try:
             response = requests.get(
                 url,
@@ -191,6 +234,11 @@ def _fetch_feed(url: str, category: str):
                 timeout=ARXIV_API_TIMEOUT,
             )
             response.raise_for_status()
+        except requests.HTTPError as e:
+            response = e.response
+            status_code = response.status_code if response is not None else None
+            retry_after = _retry_after_seconds(response)
+            last_error = _one_line(e)
         except requests.RequestException as e:
             last_error = _one_line(e)
         else:
@@ -212,7 +260,7 @@ def _fetch_feed(url: str, category: str):
                 return feed
 
         if attempt < attempts:
-            delay = ARXIV_API_RETRY_DELAY * attempt
+            delay = _retry_delay_seconds(attempt, status_code, retry_after)
             log.warning(
                 "  arXiv feed fetch failed for %s (attempt %d/%d): %s; retrying in %.1fs",
                 category, attempt, attempts, last_error, delay,
@@ -226,10 +274,13 @@ def _fetch_feed(url: str, category: str):
 
 def fetch_entries(target_date) -> list[dict]:
     """Fetch all category API queries (rate-limited) and return deduped papers."""
-    start_utc, end_utc = _date_bounds_utc(target_date)
+    start_date = _fetch_start_date(target_date)
+    start_utc, end_utc = _date_range_bounds_utc(start_date, target_date)
     log.info(
-        "Target date: %s local (%s to %s GMT)",
-        target_date.isoformat(), _arxiv_date(start_utc), _arxiv_date(end_utc),
+        "Target date range: %s local (%s to %s GMT)",
+        _format_date_range(start_date, target_date),
+        _arxiv_date(start_utc),
+        _arxiv_date(end_utc),
     )
     papers: dict[str, dict] = {}
     for i, cat in enumerate(CATEGORIES):
@@ -246,7 +297,7 @@ def fetch_entries(target_date) -> list[dict]:
             paper = parse_entry(entry, cat)
             if paper is not None:
                 merge_paper(papers, paper)
-    return list(papers.values())
+    return sorted(papers.values(), key=_paper_sort_key, reverse=True)
 
 
 def parse_entry(entry, source_category: str) -> dict | None:
@@ -294,6 +345,8 @@ def parse_entry(entry, source_category: str) -> dict | None:
         "abstract": abstract,
         "announce_type": atype,
         "link": link.strip(),
+        "published": entry.get("published", ""),
+        "updated": entry.get("updated", ""),
         "categories": {source_category},
     }
 
@@ -308,6 +361,10 @@ def merge_paper(papers: dict, paper: dict) -> None:
     order = {"new": 0, "cross": 1, "replace": 2, "replace-cross": 3}
     if order.get(paper["announce_type"], 9) < order.get(existing["announce_type"], 9):
         existing["announce_type"] = paper["announce_type"]
+    if not existing.get("published"):
+        existing["published"] = paper.get("published", "")
+    if not existing.get("updated"):
+        existing["updated"] = paper.get("updated", "")
 
 
 # --------------------------------------------------------------------------- #
@@ -352,6 +409,20 @@ def _parse_iso(s: str) -> datetime:
         return datetime.now(timezone.utc)
 
 
+def _parse_optional_iso(s: str) -> datetime | None:
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _paper_sort_key(paper: dict) -> tuple[datetime, str]:
+    fallback = datetime.min.replace(tzinfo=timezone.utc)
+    published = _parse_optional_iso(paper.get("published", ""))
+    return (published or fallback, paper["id"])
+
+
 def select_new(papers: list[dict], state: dict) -> list[dict]:
     candidates = [
         p for p in papers
@@ -359,7 +430,7 @@ def select_new(papers: list[dict], state: dict) -> list[dict]:
         and p["id"] not in state
         and passes_filter(p)
     ]
-    candidates.sort(key=lambda p: p["id"], reverse=True)
+    candidates.sort(key=_paper_sort_key, reverse=True)
     if MAX_PAPERS > 0:
         candidates = candidates[:MAX_PAPERS]
     today = datetime.now(timezone.utc).isoformat()
@@ -673,6 +744,8 @@ def render_paper_html(p: dict, figure_cids: dict, equation_cids: dict) -> str:
     enr = p.get("enrichment", {})
     figs = _figures_html(enr.get("figures", []), figure_cids)
     eqs = _equations_html(enr.get("equations", []), equation_cids, id(p))
+    published = _published_date_label(p)
+    submitted = f" &middot; submitted {html.escape(published)}" if published else ""
 
     return f"""\
 <div style="margin:0 0 22px 0;padding:0 0 16px 0;border-bottom:1px solid #eee;">
@@ -682,7 +755,7 @@ def render_paper_html(p: dict, figure_cids: dict, equation_cids: dict) -> str:
   <div style="font-size:12px;color:#666;margin-top:3px;">{authors}</div>
   <div style="font-size:11px;color:#999;margin-top:2px;">
     <a href="{html.escape(p['link'])}" style="color:#999;">arXiv:{html.escape(p['id'])}</a>
-    &middot; {html.escape(cats)}
+    &middot; {html.escape(cats)}{submitted}
   </div>
   {summ}
   {figs}
@@ -722,7 +795,11 @@ def render_text(papers: list[dict], date_str: str) -> str:
         enr = p.get("enrichment", {})
         out.append(p["title"])
         out.append(_short_authors(p["authors"]))
-        out.append(f"arXiv:{p['id']}  [{', '.join(sorted(p['categories']))}]  {p['link']}")
+        published = _published_date_label(p)
+        meta = f"arXiv:{p['id']}  [{', '.join(sorted(p['categories']))}]  {p['link']}"
+        if published:
+            meta += f"  submitted {published}"
+        out.append(meta)
         if s.get("en"):
             out.append("[EN]")
             out += [f"  - {l}" for l in s["en"]]
@@ -791,6 +868,13 @@ def build_message(papers: list[dict], date_str: str):
     return root, len(images)
 
 
+def _published_date_label(paper: dict) -> str:
+    published = _parse_optional_iso(paper.get("published", ""))
+    if not published:
+        return ""
+    return published.date().isoformat()
+
+
 def send_message(msg) -> None:
     if not (GMAIL_ADDRESS and GMAIL_APP_PASSWORD and EMAIL_TO):
         log.error("Missing email config: set GMAIL_ADDRESS, GMAIL_APP_PASSWORD, EMAIL_TO")
@@ -808,7 +892,8 @@ def send_message(msg) -> None:
 
 def main() -> None:
     target_date = resolve_digest_date()
-    date_str = target_date.isoformat()
+    start_date = _fetch_start_date(target_date)
+    date_str = _format_date_range(start_date, target_date)
     log.info("=== arXiv cond-mat digest (%s backend): %s ===", LLM_BACKEND, date_str)
 
     if LLM_BACKEND == "ollama":
@@ -826,7 +911,7 @@ def main() -> None:
     log.info("New papers to process: %d", len(papers))
 
     if not papers:
-        log.info("Nothing new today.")
+        log.info("Nothing new in target date range.")
         if SEND_WHEN_EMPTY:
             msg, _ = build_message([], date_str)
             send_message(msg)

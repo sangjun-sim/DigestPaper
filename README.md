@@ -11,7 +11,7 @@ Categories: `cond-mat.mtrl-sci`, `cond-mat.mes-hall`, `cond-mat.str-el`, `cond-m
 ```text
 Your computer's scheduler (cron / launchd / Task Scheduler, daily)
    |
-   +-- 1. Search the arXiv API for the selected date across four categories,
+   +-- 1. Search the arXiv API for the selected date plus recent lookback days,
    |      deduplicate results, and skip papers already sent
    +-- 2. For each paper:
    |      +-- abstract -> local LLM three-line English/Korean summary
@@ -72,7 +72,7 @@ python arxiv_digest.py
 
 If the run completes and an email arrives, setup is working. The log lines containing `figures=.. equations=.. source=..` show the extraction result for each paper.
 
-> On the first run, the state file is empty, so the project sends papers for the selected date. Later runs skip papers that were already sent.
+> On the first run, the state file is empty, so the project sends papers for the selected date range. Later runs skip papers that were already sent.
 
 ---
 
@@ -95,10 +95,14 @@ Set these with environment variables or in `.env`.
 | Variable | Default | Description |
 |---|---|---|
 | `OLLAMA_MODEL` | `exaone3.5:7.8b` | Summary model. Alternatives: `qwen2.5:7b`, `qwen2.5:14b` |
-| `DIGEST_DATE` | today's date | Date to fetch, formatted as `YYYY-MM-DD`. Leave empty to use today's local date |
+| `DIGEST_DATE` | today's date | Last date to fetch, formatted as `YYYY-MM-DD`. Leave empty to use today's local date |
+| `DIGEST_LOOKBACK_DAYS` | `3` | Number of local dates to query, including `DIGEST_DATE`. This catches papers submitted on earlier dates when arXiv releases a backlog all at once |
 | `DIGEST_LANG` | `bilingual` | `en`, `ko`, or `bilingual` |
 | `DIGEST_MAX_PAPERS` | `0` | Maximum papers to process. `0` means no cap. Use something like `30` for shorter runs |
 | `DIGEST_API_MAX_RESULTS` | `2000` | Maximum arXiv API results per category |
+| `DIGEST_API_REQUEST_DELAY` | `6.0` | Seconds to wait between arXiv API category requests |
+| `DIGEST_API_RETRIES` | `4` | Fetch attempts per arXiv API category before failing |
+| `DIGEST_API_429_RETRY_DELAY` | `60.0` | Initial retry delay, in seconds, when arXiv returns HTTP 429 |
 | `DIGEST_MAX_FIGURES` | `1` | Figures per paper |
 | `DIGEST_MAX_EQUATIONS` | `3` | Equations per paper |
 | `DIGEST_EMBED_IMAGES` | `true` | `true` embeds images inline; `false` uses remote links |
