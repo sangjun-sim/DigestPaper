@@ -98,6 +98,7 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 
 SEND_WHEN_EMPTY = os.environ.get("DIGEST_SEND_WHEN_EMPTY", "false").lower() == "true"
+MAX_EMAIL_BYTES = int(os.environ.get("DIGEST_MAX_EMAIL_BYTES", str(20 * 1024 * 1024)))
 RENDER_EQUATIONS = os.environ.get("DIGEST_RENDER_EQUATIONS", "true").lower() == "true"
 EQUATION_DPI = int(os.environ.get("DIGEST_EQUATION_DPI", "180"))
 EQUATION_FONT_SIZE = float(os.environ.get("DIGEST_EQUATION_FONT_SIZE", "16"))
@@ -667,8 +668,8 @@ def _normalize_latex_for_mathtext(latex: str) -> str:
     return s
 
 
-def _render_equation_png(latex: str) -> bytes | None:
-    if not (RENDER_EQUATIONS and EMBED_IMAGES):
+def _render_equation_png(latex: str, *, render_equations: bool = True) -> bytes | None:
+    if not render_equations:
         return None
     plt = _get_math_renderer()
     if plt is None:
@@ -823,10 +824,22 @@ def render_text(papers: list[dict], date_str: str) -> str:
 # 5. Email assembly (multipart/related, inline CID figures) — build vs send
 # --------------------------------------------------------------------------- #
 
-def build_message(papers: list[dict], date_str: str):
+def build_message(
+    papers: list[dict],
+    date_str: str,
+    *,
+    embed_images: bool | None = None,
+    render_equations: bool | None = None,
+):
     """Build the MIME message. Returns (message, num_embedded_images)."""
+    if embed_images is None:
+        embed_images = EMBED_IMAGES
+    if render_equations is None:
+        render_equations = RENDER_EQUATIONS
+    render_equations = bool(embed_images and render_equations)
+
     figure_cids, equation_cids, images = {}, {}, []
-    if EMBED_IMAGES:
+    if embed_images:
         fig_n = 0
         for p in papers:
             for fig in p.get("enrichment", {}).get("figures", []):
@@ -838,7 +851,7 @@ def build_message(papers: list[dict], date_str: str):
         eq_n = 0
         for p in papers:
             for i, eq in enumerate(p.get("enrichment", {}).get("equations", [])):
-                data = _render_equation_png(eq)
+                data = _render_equation_png(eq, render_equations=render_equations)
                 if data:
                     eq_n += 1
                     cid = f"eq{eq_n}@digest"
@@ -868,6 +881,126 @@ def build_message(papers: list[dict], date_str: str):
     return root, len(images)
 
 
+def _message_size_bytes(msg) -> int:
+    return len(msg.as_bytes())
+
+
+def _format_bytes(size: int) -> str:
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _message_variants() -> list[tuple[str, bool, bool]]:
+    variants = []
+    if EMBED_IMAGES:
+        if RENDER_EQUATIONS:
+            variants.append(("inline figures and equation images", True, True))
+            variants.append(("inline figures, LaTeX equations", True, False))
+        else:
+            variants.append(("inline figures, LaTeX equations", True, False))
+    variants.append(("remote figure links, LaTeX equations", False, False))
+
+    deduped = []
+    seen = set()
+    for label, embed_images, render_equations in variants:
+        key = (embed_images, render_equations)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((label, embed_images, render_equations))
+    return deduped
+
+
+def build_message_for_sending(papers: list[dict], date_str: str):
+    """Build the largest message variant that fits the configured email cap."""
+    last = None
+    variants = _message_variants()
+    for i, (label, embed_images, render_equations) in enumerate(variants):
+        msg, n_imgs = build_message(
+            papers,
+            date_str,
+            embed_images=embed_images,
+            render_equations=render_equations,
+        )
+        size = _message_size_bytes(msg)
+        log.info("Email candidate: %s, %s, %d embedded images",
+                 label, _format_bytes(size), n_imgs)
+        last = (msg, n_imgs, size, label)
+        if MAX_EMAIL_BYTES <= 0 or size <= MAX_EMAIL_BYTES:
+            return last
+        if i < len(variants) - 1:
+            log.warning("  candidate exceeds DIGEST_MAX_EMAIL_BYTES=%s; trying lighter email",
+                        _format_bytes(MAX_EMAIL_BYTES))
+        else:
+            log.warning("  lightest email candidate still exceeds DIGEST_MAX_EMAIL_BYTES=%s",
+                        _format_bytes(MAX_EMAIL_BYTES))
+    return last
+
+
+def _email_split_target_bytes() -> int:
+    if MAX_EMAIL_BYTES <= 0:
+        return 0
+    return max(1, int(MAX_EMAIL_BYTES * 0.9))
+
+
+def _part_date_str(date_str: str, part: int, total: int) -> str:
+    if total <= 1:
+        return date_str
+    return f"{date_str} (part {part}/{total})"
+
+
+def _lightest_message_size(papers: list[dict], date_str: str) -> int:
+    msg, _ = build_message(
+        papers,
+        date_str,
+        embed_images=False,
+        render_equations=False,
+    )
+    return _message_size_bytes(msg)
+
+
+def _split_papers_for_email(papers: list[dict], date_str: str) -> list[list[dict]]:
+    target = _email_split_target_bytes()
+    if target <= 0 or len(papers) <= 1:
+        return [papers]
+
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    for paper in papers:
+        candidate = current + [paper]
+        if current and _lightest_message_size(candidate, date_str) > target:
+            chunks.append(current)
+            current = [paper]
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def build_messages_for_sending(papers: list[dict], date_str: str):
+    """Return one or more sendable message variants, splitting text-heavy digests."""
+    first = build_message_for_sending(papers, date_str)
+    if MAX_EMAIL_BYTES <= 0 or first[2] <= MAX_EMAIL_BYTES or len(papers) <= 1:
+        return [(papers, date_str, *first)]
+
+    chunks = _split_papers_for_email(papers, date_str)
+    if len(chunks) <= 1:
+        return [(papers, date_str, *first)]
+
+    log.warning(
+        "Lightest single digest is %s; splitting %d papers into %d emails",
+        _format_bytes(first[2]), len(papers), len(chunks),
+    )
+    messages = []
+    total = len(chunks)
+    for i, chunk in enumerate(chunks, 1):
+        part_date = _part_date_str(date_str, i, total)
+        messages.append((chunk, part_date, *build_message_for_sending(chunk, part_date)))
+    return messages
+
+
 def _published_date_label(paper: dict) -> str:
     published = _parse_optional_iso(paper.get("published", ""))
     if not published:
@@ -884,6 +1017,29 @@ def send_message(msg) -> None:
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT) as server:
         server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
         server.sendmail(GMAIL_ADDRESS, recipients, msg.as_string())
+
+
+def send_digest_messages(papers: list[dict], date_str: str) -> None:
+    messages = build_messages_for_sending(papers, date_str)
+    for i, (chunk, part_date, msg, n_imgs, msg_size, variant) in enumerate(messages, 1):
+        label = f"part {i}/{len(messages)}" if len(messages) > 1 else "single email"
+        try:
+            send_message(msg)
+        except smtplib.SMTPSenderRefused as e:
+            if e.smtp_code != 552 or variant == "remote figure links, LaTeX equations":
+                raise
+            log.warning("Gmail refused %s as too large; retrying without embedded images", label)
+            msg, n_imgs = build_message(
+                chunk,
+                part_date,
+                embed_images=False,
+                render_equations=False,
+            )
+            msg_size = _message_size_bytes(msg)
+            variant = "remote figure links, LaTeX equations"
+            send_message(msg)
+        log.info("Email sent (%s, %s, %s, %d embedded images).",
+                 label, variant, _format_bytes(msg_size), n_imgs)
 
 
 # --------------------------------------------------------------------------- #
@@ -913,8 +1069,7 @@ def main() -> None:
     if not papers:
         log.info("Nothing new in target date range.")
         if SEND_WHEN_EMPTY:
-            msg, _ = build_message([], date_str)
-            send_message(msg)
+            send_digest_messages([], date_str)
         save_state(state)
         return
 
@@ -937,9 +1092,7 @@ def main() -> None:
                  len(enr["figures"]), len(enr["equations"]), enr["source"])
     log.info("Processed %d papers in %.0f s", len(papers), time.time() - t0)
 
-    msg, n_imgs = build_message(papers, date_str)
-    send_message(msg)
-    log.info("Email sent (%d embedded images).", n_imgs)
+    send_digest_messages(papers, date_str)
 
     save_state(state)
     log.info("=== Done ===")

@@ -106,6 +106,7 @@ Set these with environment variables or in `.env`.
 | `DIGEST_MAX_FIGURES` | `1` | Figures per paper |
 | `DIGEST_MAX_EQUATIONS` | `3` | Equations per paper |
 | `DIGEST_EMBED_IMAGES` | `true` | `true` embeds images inline; `false` uses remote links |
+| `DIGEST_MAX_EMAIL_BYTES` | `20971520` | Maximum generated email size before automatically falling back to lighter inline-image options or splitting the digest into multiple emails. `0` disables the pre-send size cap |
 | `DIGEST_FETCH_DELAY` | `1.0` | Delay, in seconds, between arXiv fetches |
 | `DIGEST_RENDER_EQUATIONS` | `true` | Render equations as inline PNG images when `DIGEST_EMBED_IMAGES=true` |
 | `DIGEST_EQUATION_DPI` | `180` | Resolution for rendered equation images |
@@ -133,6 +134,7 @@ Because the digest can produce English/Korean summaries, Korean quality matters.
 - **Your computer must be on.** If a laptop is asleep, cron skips the run; launchd and Windows Task Scheduler can catch up depending on settings.
 - **Very new papers may not have arXiv HTML yet.** In that case, the email may include only the summary and omit figures or equations. This is normal, and HTML often appears within a day.
 - **Equations are rendered locally as images.** If `matplotlib` is missing or a formula uses unsupported LaTeX, the email falls back to the original LaTeX source for that equation.
+- **Large digests may exceed email provider limits.** The script measures the generated message, falls back from inline figures/equation images to lighter remote links, and splits text-heavy digests into multiple emails when needed.
 - **The "representative figure" is heuristic.** The first `<figure>` is often an overview or schematic, but it is not always the best figure.
 - **Copyright:** figures are part of the paper's copyrighted content. Personal use in your own mailbox is usually fine, but redistribution or product use should rely only on papers with suitable CC licenses, such as `dc:rights`.
 - arXiv requests are rate-limited. Aside from metadata and abstracts, the project only reads open arXiv full text and links back to the original paper.
