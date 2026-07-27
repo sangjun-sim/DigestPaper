@@ -84,7 +84,7 @@ DIGEST_LOOKBACK_DAYS = max(1, int(os.environ.get("DIGEST_LOOKBACK_DAYS", "3")))
 MAX_FIGURES = int(os.environ.get("DIGEST_MAX_FIGURES", "1"))     # figures per paper
 MAX_EQUATIONS = int(os.environ.get("DIGEST_MAX_EQUATIONS", "3")) # equations per paper
 EMBED_IMAGES = os.environ.get("DIGEST_EMBED_IMAGES", "true").lower() == "true"
-FETCH_DELAY = float(os.environ.get("DIGEST_FETCH_DELAY", "1.0")) # delay between arXiv fetches
+FETCH_DELAY = float(os.environ.get("DIGEST_FETCH_DELAY", "5.0")) # delay between arXiv fetches
 ENRICH_TIMEOUT = int(os.environ.get("DIGEST_ENRICH_TIMEOUT", "30"))
 
 STATE_PATH = Path(os.environ.get("DIGEST_STATE", "state/seen_ids.json"))

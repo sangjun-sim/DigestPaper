@@ -107,7 +107,7 @@ Set these with environment variables or in `.env`.
 | `DIGEST_MAX_EQUATIONS` | `3` | Equations per paper |
 | `DIGEST_EMBED_IMAGES` | `true` | `true` embeds images inline; `false` uses remote links |
 | `DIGEST_MAX_EMAIL_BYTES` | `20971520` | Maximum generated email size before automatically falling back to lighter inline-image options or splitting the digest into multiple emails. `0` disables the pre-send size cap |
-| `DIGEST_FETCH_DELAY` | `1.0` | Delay, in seconds, between arXiv fetches |
+| `DIGEST_FETCH_DELAY` | `5.0` | Delay, in seconds, between arXiv fetches |
 | `DIGEST_RENDER_EQUATIONS` | `true` | Render equations as inline PNG images when `DIGEST_EMBED_IMAGES=true` |
 | `DIGEST_EQUATION_DPI` | `180` | Resolution for rendered equation images |
 | `DIGEST_EQUATION_FONT_SIZE` | `16` | Font size for rendered equation images |
