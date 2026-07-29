@@ -4,7 +4,7 @@ arXiv cond-mat daily digest
 ===========================
 
 Every day, fetch new submissions from selected arXiv cond-mat subcategories,
-write a bilingual (English + Korean) 3-line summary of each with a local LLM
+write a Korean 3-line summary of each with a local LLM
 (Ollama), attach the paper's representative figure and key equations, and email
 one digest via Gmail SMTP.
 
@@ -72,7 +72,7 @@ OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "180"))
 OLLAMA_TEMPERATURE = float(os.environ.get("OLLAMA_TEMPERATURE", "0.3"))
 ANTHROPIC_MODEL = os.environ.get("DIGEST_MODEL", "claude-haiku-4-5-20251001")
 
-SUMMARY_LANG = os.environ.get("DIGEST_LANG", "bilingual")        # en | ko | bilingual
+SUMMARY_LANG = os.environ.get("DIGEST_LANG", "ko")               # en | ko | bilingual
 MAX_PAPERS = int(os.environ.get("DIGEST_MAX_PAPERS", "0"))       # 0 = no cap
 MAX_AUTHORS_SHOWN = 8
 DIGEST_DATE = os.environ.get("DIGEST_DATE", "").strip()          # YYYY-MM-DD, local date

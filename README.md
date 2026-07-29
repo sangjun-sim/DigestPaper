@@ -1,6 +1,6 @@
 # arXiv Condensed Matter Daily Digest
 
-Every day, this project collects new papers from four arXiv condensed matter categories, summarizes each abstract with a **local LLM (Ollama)** in **three English and Korean lines**, attaches one representative figure plus key LaTeX equations, and sends everything as a single email. Summarization happens entirely on your own computer, with no API cost and no paper data sent to an external service when using the local backend.
+Every day, this project collects new papers from four arXiv condensed matter categories, summarizes each abstract with a **local LLM (Ollama)** in **three Korean lines**, attaches one representative figure plus key LaTeX equations, and sends everything as a single email. Summarization happens entirely on your own computer, with no API cost and no paper data sent to an external service when using the local backend.
 
 Categories: `cond-mat.mtrl-sci`, `cond-mat.mes-hall`, `cond-mat.str-el`, `cond-mat.supr-con`
 
@@ -14,7 +14,7 @@ Your computer's scheduler (cron / launchd / Task Scheduler, daily)
    +-- 1. Search the arXiv API for the selected date across four categories,
    |      deduplicate results, and skip papers already sent
    +-- 2. For each paper:
-   |      +-- abstract -> local LLM three-line English/Korean summary
+   |      +-- abstract -> local LLM three-line Korean summary
    |      +-- arxiv.org/html/<id> -> figures + equations
    |          (fallback to ar5iv, then omit if unavailable)
    +-- 3. Send one HTML email through Gmail SMTP:
@@ -96,7 +96,7 @@ Set these with environment variables or in `.env`.
 |---|---|---|
 | `OLLAMA_MODEL` | `exaone3.5:7.8b` | Summary model. Alternatives: `qwen2.5:7b`, `qwen2.5:14b` |
 | `DIGEST_DATE` | today's date | Date to fetch, formatted as `YYYY-MM-DD`. Leave empty to use today's local date |
-| `DIGEST_LANG` | `bilingual` | `en`, `ko`, or `bilingual` |
+| `DIGEST_LANG` | `ko` | `en`, `ko`, or `bilingual` |
 | `DIGEST_MAX_PAPERS` | `0` | Maximum papers to process. `0` means no cap. Use something like `30` for shorter runs |
 | `DIGEST_API_MAX_RESULTS` | `2000` | Maximum arXiv API results per category |
 | `DIGEST_MAX_FIGURES` | `1` | Figures per paper |
