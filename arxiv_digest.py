@@ -56,7 +56,9 @@ INCLUDE_ANNOUNCE_TYPES = {"new", "cross"}          # skip "replace" / "replace-c
 
 ARXIV_API_BASE = "https://export.arxiv.org/api/query"
 ARXIV_REQUEST_DELAY = float(os.environ.get("DIGEST_API_REQUEST_DELAY", "6.0"))
-ARXIV_API_MAX_RESULTS = int(os.environ.get("DIGEST_API_MAX_RESULTS", "2000"))
+# Page size for each arXiv API request. Results beyond this limit are fetched
+# through sequential pagination so lowering the value does not omit papers.
+ARXIV_API_MAX_RESULTS = max(1, int(os.environ.get("DIGEST_API_MAX_RESULTS", "100")))
 ARXIV_API_TIMEOUT = int(os.environ.get("DIGEST_API_TIMEOUT", "45"))
 ARXIV_API_RETRIES = int(os.environ.get("DIGEST_API_RETRIES", "4"))
 ARXIV_API_RETRY_DELAY = float(os.environ.get("DIGEST_API_RETRY_DELAY", "15.0"))
@@ -156,14 +158,20 @@ def _arxiv_date(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%d%H%M")
 
 
-def _api_url(category: str, start_utc: datetime, end_utc: datetime) -> str:
+def _api_url(
+    category: str,
+    start_utc: datetime,
+    end_utc: datetime,
+    *,
+    start: int = 0,
+) -> str:
     query = (
         f"cat:{category} AND "
         f"submittedDate:[{_arxiv_date(start_utc)} TO {_arxiv_date(end_utc)}]"
     )
     params = {
         "search_query": query,
-        "start": 0,
+        "start": start,
         "max_results": ARXIV_API_MAX_RESULTS,
         "sortBy": "submittedDate",
         "sortOrder": "descending",
@@ -274,7 +282,7 @@ def _fetch_feed(url: str, category: str):
 
 
 def fetch_entries(target_date) -> list[dict]:
-    """Fetch all category API queries (rate-limited) and return deduped papers."""
+    """Fetch all category pages (rate-limited) and return deduped papers."""
     start_date = _fetch_start_date(target_date)
     start_utc, end_utc = _date_range_bounds_utc(start_date, target_date)
     log.info(
@@ -284,20 +292,60 @@ def fetch_entries(target_date) -> list[dict]:
         _arxiv_date(end_utc),
     )
     papers: dict[str, dict] = {}
-    for i, cat in enumerate(CATEGORIES):
-        if i > 0:
-            time.sleep(ARXIV_REQUEST_DELAY)        # respect arXiv's 1 request / 3 s
-        url = _api_url(cat, start_utc, end_utc)
-        log.info("Fetching %s", url)
-        feed = _fetch_feed(url, cat)
-        log.info("  %d entries", len(feed.entries))
-        total = int(feed.feed.get("opensearch_totalresults", len(feed.entries)) or 0)
-        if total > len(feed.entries):
-            log.warning("  returned %d of %d results; raise DIGEST_API_MAX_RESULTS", len(feed.entries), total)
-        for entry in feed.entries:
-            paper = parse_entry(entry, cat)
-            if paper is not None:
-                merge_paper(papers, paper)
+    request_count = 0
+    for cat in CATEGORIES:
+        start = 0
+        category_count = 0
+        while True:
+            if request_count > 0:
+                # Respect arXiv's request interval between pages as well as
+                # between categories.
+                time.sleep(ARXIV_REQUEST_DELAY)
+            url = _api_url(cat, start_utc, end_utc, start=start)
+            log.info("Fetching %s", url)
+            feed = _fetch_feed(url, cat)
+            request_count += 1
+
+            entries = list(feed.entries)
+            raw_total = feed.feed.get("opensearch_totalresults")
+            try:
+                reported_total = int(raw_total) if raw_total is not None else None
+            except (TypeError, ValueError):
+                reported_total = None
+            if reported_total is not None:
+                reported_total = max(reported_total, start + len(entries))
+            progress = start + len(entries)
+            log.info(
+                "  page start=%d: %d entries (%d/%s)",
+                start,
+                len(entries),
+                progress,
+                reported_total if reported_total is not None else "?",
+            )
+
+            if not entries:
+                if reported_total is not None and start < reported_total:
+                    raise ArxivFeedError(
+                        f"arXiv API returned an empty page for {cat} at "
+                        f"start={start} before reported total={reported_total}"
+                    )
+                break
+
+            for entry in entries:
+                paper = parse_entry(entry, cat)
+                if paper is not None:
+                    merge_paper(papers, paper)
+            category_count += len(entries)
+            start += len(entries)
+            if reported_total is not None:
+                if start >= reported_total:
+                    break
+            elif len(entries) < ARXIV_API_MAX_RESULTS:
+                # If arXiv omits totalResults, a short page is the only safe
+                # end-of-results signal. A full page must be followed.
+                break
+
+        log.info("  %s total entries: %d", cat, category_count)
     return sorted(papers.values(), key=_paper_sort_key, reverse=True)
 
 

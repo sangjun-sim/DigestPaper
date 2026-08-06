@@ -99,8 +99,8 @@ Set these with environment variables or in `.env`.
 | `DIGEST_LOOKBACK_DAYS` | `3` | Number of local dates to query, including `DIGEST_DATE`. This catches papers submitted on earlier dates when arXiv releases a backlog all at once |
 | `DIGEST_LANG` | `bilingual` | `en`, `ko`, or `bilingual` |
 | `DIGEST_MAX_PAPERS` | `0` | Maximum papers to process. `0` means no cap. Use something like `30` for shorter runs |
-| `DIGEST_API_MAX_RESULTS` | `2000` | Maximum arXiv API results per category |
-| `DIGEST_API_REQUEST_DELAY` | `6.0` | Seconds to wait between arXiv API category requests |
+| `DIGEST_API_MAX_RESULTS` | `100` | arXiv API page size. Larger result sets are fetched through sequential pagination, so this does not cap the digest |
+| `DIGEST_API_REQUEST_DELAY` | `6.0` | Seconds to wait between all arXiv API requests, including pagination |
 | `DIGEST_API_RETRIES` | `4` | Fetch attempts per arXiv API category before failing |
 | `DIGEST_API_429_RETRY_DELAY` | `60.0` | Initial retry delay, in seconds, when arXiv returns HTTP 429 |
 | `DIGEST_MAX_FIGURES` | `1` | Figures per paper |
